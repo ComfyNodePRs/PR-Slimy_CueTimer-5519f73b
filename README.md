@@ -27,7 +27,7 @@ Put this repository in `ComfyUI/custom_nodes/` and restart ComfyUI.
 
 ```
 cd ComfyUI/custom_nodes
-git clone https://github.com/<your-account>/Slimy_CueTimer.git
+git clone https://github.com/Slimy-Comfy/Slimy_CueTimer.git
 ```
 
 The node is **Slimy_CueTimer** in the `Slimy/Utils` category.
