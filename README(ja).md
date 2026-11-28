@@ -26,7 +26,7 @@ ComfyUI用の進捗モニターノードです。
 ```
 cd ComfyUI/custom_nodes
 git clone https://github.com/Slimy-Comfy/Slimy_CueTimer.git
-
+```
 
 ノードは `Slimy/Utils` カテゴリの **Slimy_CueTimer** です。
 
