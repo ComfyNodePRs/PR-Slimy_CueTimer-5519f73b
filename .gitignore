@@ -1,5 +1,7 @@
-CueTimerDesktop.log
-*.log
+# Python
 __pycache__/
 *.pyc
-CueTimerDesktop.ini
+
+# Desktop Widget: written per user at runtime
+DesktopApp/files/CueTimerDesktop.log
+DesktopApp/files/CueTimerDesktop.ini

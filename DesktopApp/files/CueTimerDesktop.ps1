@@ -14,7 +14,7 @@ try {
 } catch {}
 # Shown as the status-text tooltip and logged at startup, so it is always clear
 # WHICH script file the exe actually ran (it runs DesktopApp\files\CueTimerDesktop.ps1).
-$script:buildTag = 'CueTimerDesktop.ps1 2026-10-30 history+anchor'
+$script:buildTag = 'CueTimerDesktop.ps1 2026-11-18 async-poll-backoff'
 trap { try { ($_ | Out-String) | Set-Content -Encoding UTF8 $script:logPath } catch {} ; exit 1 }
 
 Add-Type -AssemblyName PresentationFramework
@@ -50,6 +50,8 @@ try {
 $stateUrl   = $baseUrl + '/slimy/cuetimer/mirror_state'
 $controlUrl = $baseUrl + '/slimy/cuetimer/mirror_control'
 $previewUrl = $baseUrl + '/slimy/cuetimer/mirror_preview'
+$forceStopUrl = $baseUrl + '/slimy/cuetimer/force_interrupt'
+$script:forceStopGraceSec = 1.0   # wait this long for the normal interrupt before forcing
 
 # Native hit-testing: 8 px edge/corners resize, everything else is drag-to-move.
 Add-Type @"
@@ -73,7 +75,89 @@ public static class SlimyNative {
         Title="Slimy CueTimer" Width="430" Height="520" MinWidth="160" MinHeight="190"
         WindowStyle="None" ResizeMode="CanResize" Background="#111318"
         ShowInTaskbar="True" SnapsToDevicePixels="True">
-  <Border Background="#111318" BorderBrush="#2c313d" BorderThickness="1" CornerRadius="8" Padding="10">
+  <Window.Resources>
+    <!-- Flat icon button for the video bar. -->
+    <Style x:Key="VBarButton" TargetType="Button">
+      <Setter Property="Foreground" Value="#E6EAF0"/>
+      <Setter Property="Width" Value="28"/>
+      <Setter Property="Height" Value="24"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="FontFamily" Value="Segoe Fluent Icons, Segoe MDL2 Assets"/>
+      <Setter Property="FontSize" Value="13"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Button">
+            <Border x:Name="Bd" Background="Transparent" CornerRadius="4">
+              <ContentPresenter HorizontalAlignment="Center" VerticalAlignment="Center"/>
+            </Border>
+            <ControlTemplate.Triggers>
+              <Trigger Property="IsMouseOver" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#33FFFFFF"/>
+              </Trigger>
+              <Trigger Property="IsPressed" Value="True">
+                <Setter TargetName="Bd" Property="Background" Value="#55FFFFFF"/>
+              </Trigger>
+            </ControlTemplate.Triggers>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SeekFill" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RepeatButton">
+            <Grid Background="Transparent">
+              <Border Height="4" CornerRadius="2" Background="#00D95A" VerticalAlignment="Center"/>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SeekEmpty" TargetType="RepeatButton">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="RepeatButton">
+            <Grid Background="Transparent"/>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+    <Style x:Key="SeekSlider" TargetType="Slider">
+      <Setter Property="Focusable" Value="False"/>
+      <Setter Property="IsMoveToPointEnabled" Value="True"/>
+      <Setter Property="Cursor" Value="Hand"/>
+      <Setter Property="Template">
+        <Setter.Value>
+          <ControlTemplate TargetType="Slider">
+            <Grid Background="Transparent" Height="18">
+              <Border Height="4" CornerRadius="2" Background="#55FFFFFF" VerticalAlignment="Center"/>
+              <Track x:Name="PART_Track">
+                <Track.DecreaseRepeatButton>
+                  <RepeatButton Style="{StaticResource SeekFill}" Command="{x:Static Slider.DecreaseLarge}"/>
+                </Track.DecreaseRepeatButton>
+                <Track.IncreaseRepeatButton>
+                  <RepeatButton Style="{StaticResource SeekEmpty}" Command="{x:Static Slider.IncreaseLarge}"/>
+                </Track.IncreaseRepeatButton>
+                <Track.Thumb>
+                  <Thumb Width="12" Height="12">
+                    <Thumb.Template>
+                      <ControlTemplate TargetType="Thumb">
+                        <Ellipse Fill="#00FF66" Stroke="#0B0D11" StrokeThickness="1"/>
+                      </ControlTemplate>
+                    </Thumb.Template>
+                  </Thumb>
+                </Track.Thumb>
+              </Track>
+            </Grid>
+          </ControlTemplate>
+        </Setter.Value>
+      </Setter>
+    </Style>
+  </Window.Resources>
+  <Border x:Name="RootBorder" Background="#111318" BorderBrush="#2c313d" BorderThickness="1" CornerRadius="8" Padding="10">
     <Grid>
       <Grid.RowDefinitions>
         <RowDefinition Height="Auto" MinHeight="32"/>
@@ -164,7 +248,7 @@ public static class SlimyNative {
         <Grid>
           <Image x:Name="PreviewImage" Stretch="Uniform" RenderOptions.BitmapScalingMode="HighQuality"/>
           <MediaElement x:Name="FinalVideo" Stretch="Uniform" Visibility="Collapsed"
-                        LoadedBehavior="Manual" UnloadedBehavior="Manual" ScrubbingEnabled="False"
+                        LoadedBehavior="Manual" UnloadedBehavior="Manual" ScrubbingEnabled="True"
                         IsMuted="True"/>
           <TextBlock x:Name="NoPreview" Text="Waiting for CueTimer preview…" Foreground="#687386" FontSize="13"
                      HorizontalAlignment="Center" VerticalAlignment="Center"/>
@@ -173,6 +257,35 @@ public static class SlimyNative {
                   Width="54" Height="54" CornerRadius="27" Background="#99000000">
             <TextBlock Text="❚❚" Foreground="#E6EAF0" FontSize="20" FontWeight="Bold"
                        HorizontalAlignment="Center" VerticalAlignment="Center" Margin="0,-2,0,0"/>
+          </Border>
+          <!-- Final video controls (like the node's <video controls>): shown on hover. -->
+          <Border x:Name="VideoBar" VerticalAlignment="Bottom" Visibility="Collapsed" Padding="6,14,6,4">
+            <Border.Background>
+              <LinearGradientBrush StartPoint="0,0" EndPoint="0,1">
+                <GradientStop Color="#00000000" Offset="0"/>
+                <GradientStop Color="#CC000000" Offset="0.55"/>
+                <GradientStop Color="#E6000000" Offset="1"/>
+              </LinearGradientBrush>
+            </Border.Background>
+            <Grid>
+              <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="*"/>
+                <ColumnDefinition Width="Auto"/>
+                <ColumnDefinition Width="Auto"/>
+              </Grid.ColumnDefinitions>
+              <Button x:Name="VPlayButton" Grid.Column="0" Style="{StaticResource VBarButton}"
+                      Content="&#xE769;" ToolTip="Play / pause (Space)"/>
+              <TextBlock x:Name="VTimeText" Grid.Column="1" Text="0:00 / 0:00" Foreground="#C9D1DC"
+                         FontFamily="Consolas" FontSize="11" VerticalAlignment="Center" Margin="4,0,8,0"/>
+              <Slider x:Name="VSeek" Grid.Column="2" Style="{StaticResource SeekSlider}"
+                      Minimum="0" Maximum="1" Value="0" VerticalAlignment="Center"/>
+              <Button x:Name="VSoundButton" Grid.Column="3" Style="{StaticResource VBarButton}" Margin="6,0,0,0"
+                      Content="&#xE74F;" ToolTip="Sound on / off (M)"/>
+              <Button x:Name="VFullButton" Grid.Column="4" Style="{StaticResource VBarButton}"
+                      Content="&#xE740;" ToolTip="Fullscreen (F)"/>
+            </Grid>
           </Border>
         </Grid>
       </Border>
@@ -189,6 +302,13 @@ public static class SlimyNative {
             <TextBlock Text="⤴️" FontFamily="Segoe UI Emoji" FontSize="15" Margin="0,-1,4,0" VerticalAlignment="Center"/>
             <TextBlock Text="ComfyUI" FontSize="9.5" FontWeight="SemiBold" VerticalAlignment="Center"/>
           </StackPanel>
+        </Button>
+
+        <!-- Force stop: same as the node's ■ STOP (normal interrupt, then forced after a grace period). -->
+        <Button x:Name="StopButton" HorizontalAlignment="Right" VerticalAlignment="Center"
+                Height="23" MinWidth="58" Padding="7,0,8,0" ToolTip="Force stop the running queue"
+                Background="#3A1A1C" Foreground="#8A6E72" BorderBrush="#5A2A2E" Cursor="Hand">
+          <TextBlock x:Name="StopButtonText" Text="■ STOP" FontSize="10" FontWeight="Bold" VerticalAlignment="Center"/>
         </Button>
       </Grid>
     </Grid>
@@ -230,6 +350,15 @@ $controlsPanel = $window.FindName('ControlsPanel')
 $bottomPanel = $window.FindName('BottomPanel')
 $historyWrap = $window.FindName('HistoryWrap')
 $historyPanel = $window.FindName('HistoryPanel')
+$rootBorder = $window.FindName('RootBorder')
+$videoBar = $window.FindName('VideoBar')
+$vPlayButton = $window.FindName('VPlayButton')
+$vTimeText = $window.FindName('VTimeText')
+$vSeek = $window.FindName('VSeek')
+$vSoundButton = $window.FindName('VSoundButton')
+$vFullButton = $window.FindName('VFullButton')
+$stopButton = $window.FindName('StopButton')
+$stopButtonText = $window.FindName('StopButtonText')
 try { $statusText.ToolTip = $script:buildTag + "`n" + $PSCommandPath } catch {}
 try { ('{0} started {1} from {2}' -f (Get-Date -Format o), $script:buildTag, $PSCommandPath) | Add-Content -Encoding UTF8 $script:logPath } catch {}
 
@@ -275,9 +404,34 @@ $script:clickToggledAt = [DateTime]::MinValue
 $script:lastBlankClickAt = [DateTime]::MinValue
 $script:lastBlankClickX = 0.0
 $script:lastBlankClickY = 0.0
+# Video control bar / fullscreen.
+$script:videoMuted = $true          # starts muted like the node; the choice is kept for later videos
+$script:seekSyncing = $false        # true while code (not the user) moves the seek slider
+$script:seekDragging = $false
+$script:isFullscreen = $false
+$script:fsRestore = $null
 # Poll intervals: normal vs. minimized (nothing visible, only keep state roughly fresh).
 $script:pollActiveMs = 250
 $script:pollIdleMs = 2000
+# State polling runs off the UI thread (HttpClient task, collected by the timer tick),
+# so a dead / slow server can never freeze the window or make dragging stutter.
+#   connState: 'unknown' (startup) / 'ok' / 'down' (ComfyUI unreachable) / 'missing' (no CueTimer routes)
+# While not 'ok', polls back off (0.5 s -> 1 s -> 2 s -> 3 s -> 5 s) and only the
+# first failure of an outage and the reconnect are written to the log.
+$script:connState = 'unknown'
+$script:connFailCount = 0
+$script:connTimeoutCount = 0
+$script:pollTask = $null
+$script:nextPollAt = [DateTime]::MinValue
+$script:pollBackoffMs = @(500, 1000, 2000, 3000, 5000)
+$script:pollReadyMs = 750          # not generating: nothing moves, poll a bit slower
+$script:pollTimeoutLimit = 4       # consecutive timeouts before a busy server counts as down
+Add-Type -AssemblyName System.Net.Http
+$script:httpClient = [System.Net.Http.HttpClient]::new()
+$script:httpClient.Timeout = [TimeSpan]::FromSeconds(3)
+$script:httpClient.DefaultRequestHeaders.CacheControl = [System.Net.Http.Headers.CacheControlHeaderValue]::new()
+$script:httpClient.DefaultRequestHeaders.CacheControl.NoCache = $true
+$script:httpClient.DefaultRequestHeaders.CacheControl.NoStore = $true
 
 # Timer digit sizes for a given scale. $tight lowers the minimum sizes so the
 # timer can keep shrinking when the window is very narrow.
@@ -366,6 +520,14 @@ function Update-ResponsiveTypography {
         Set-RowFit $timerBox $timerPanel $contentW $reserve 5.0
         $visibleStats = if ($resultMetrics.Visibility -eq [System.Windows.Visibility]::Visible) { $resultMetrics } else { $statsPanel }
         Set-RowFit $statsBox $visibleStats $contentW $reserve 6.0
+
+        # Bottom row: status (left) / ComfyUI (center) / STOP (right). When narrow,
+        # drop the status text and move ComfyUI left so it doesn't run under STOP.
+        if ($stopButton) {
+            $narrow = $contentW -lt 230.0
+            $statusText.Visibility = if ($narrow) { 'Collapsed' } else { 'Visible' }
+            $parentButton.HorizontalAlignment = if ($narrow) { 'Left' } else { 'Center' }
+        }
     } catch {
         try { ('Layout failed: ' + $_.Exception.Message) | Add-Content -Encoding UTF8 $script:logPath } catch {}
     }
@@ -433,6 +595,7 @@ function Resize-Anchored([double]$newW, [double]$newH) {
 function Set-MiniMode([bool]$enable) {
     try {
         if ($enable -eq $script:isMini) { return }
+        if ($script:isFullscreen) { Exit-VideoFullscreen }
 
         if ($enable) {
             # Only the SIZE is remembered; the position always follows the widget.
@@ -500,8 +663,14 @@ function Set-MiniMode([bool]$enable) {
 
 function Update-StatusText([string]$mode = '') {
     if ($mode) { $script:lastStatusMode = $mode } else { $mode = $script:lastStatusMode }
+    # A force-stop result stays visible for a few seconds over the normal status.
+    if ($script:stopMsg -and [DateTime]::UtcNow -lt $script:stopMsgUntil -and $mode -ne 'disconnected' -and $mode -ne 'missing') {
+        $statusText.Text = $script:stopMsg
+        return
+    }
     switch ($mode) {
-        'disconnected' { $statusText.Text = 'ComfyUI disconnected' }
+        'disconnected' { $statusText.Text = 'Waiting for ComfyUI...' }
+        'missing' { $statusText.Text = 'CueTimer not found on ComfyUI' }
         'preview_error' { $statusText.Text = 'PreviewError' }
         default {
             if ($script:isRunning) {
@@ -520,6 +689,13 @@ function Update-TimerVisibility {
     $showTimer = $localOn -and $script:remoteTimerVisible
 
     $timerPanel.Visibility = if ($showTimer) { 'Visible' } else { 'Collapsed' }
+    if ($script:isFullscreen) {
+        # Fullscreen shows only the video; the poll must not bring the rows back.
+        $statsBox.Visibility = 'Collapsed'
+        $progress.Visibility = 'Collapsed'
+        $historyWrap.Visibility = 'Collapsed'
+        return
+    }
     if ($script:isMini) {
         $statsBox.Visibility = 'Collapsed'
         $progress.Visibility = 'Collapsed'
@@ -646,7 +822,9 @@ function Update-ResultMetrics($state) {
 function Update-PreviewVisibility {
     $localOn = $true
     if ($previewToggle -and $null -ne $previewToggle.IsChecked) { $localOn = [bool]$previewToggle.IsChecked }
-    $previewWrap.Visibility = if ((-not $script:isMini) -and $localOn -and $script:remotePeepVisible) { 'Visible' } else { 'Collapsed' }
+    $show = (-not $script:isMini) -and $localOn -and $script:remotePeepVisible
+    if ($script:isFullscreen -and -not $show) { Exit-VideoFullscreen }
+    $previewWrap.Visibility = if ($show) { 'Visible' } else { 'Collapsed' }
     Update-VideoPlayback
 }
 
@@ -667,7 +845,7 @@ function Update-VideoPlayback {
         if ($pauseBadge) { $pauseBadge.Visibility = 'Collapsed' }
         return
     }
-    $shouldPlay = (Test-PreviewNeeded) -and (-not $script:userPaused)
+    $shouldPlay = (Test-PreviewNeeded) -and (-not $script:userPaused) -and (-not $script:seekDragging)
     try {
         if ($shouldPlay -and -not $script:videoPlaying) {
             $finalVideo.Play()
@@ -680,6 +858,7 @@ function Update-VideoPlayback {
     if ($pauseBadge) {
         $pauseBadge.Visibility = if ($script:userPaused) { 'Visible' } else { 'Collapsed' }
     }
+    Update-VideoBarIcons
 }
 
 function Switch-VideoPause {
@@ -688,6 +867,225 @@ function Switch-VideoPause {
     Update-VideoPlayback
     return $true
 }
+
+# ── Final video control bar (seek / sound / fullscreen) ──────────────────────
+# Same set as the node's native <video controls>. The bar sits over the bottom
+# of the preview and only appears while the mouse is over the video.
+
+$script:glyphPlay = [string][char]0xE768
+$script:glyphPause = [string][char]0xE769
+$script:glyphMute = [string][char]0xE74F
+$script:glyphSound = [string][char]0xE767
+$script:glyphFull = [string][char]0xE740
+$script:glyphUnfull = [string][char]0xE73F
+
+function Format-VideoTime([double]$sec) {
+    if ([double]::IsNaN($sec) -or $sec -lt 0) { $sec = 0 }
+    $t = [TimeSpan]::FromSeconds([Math]::Floor($sec))
+    if ($t.TotalHours -ge 1) { return ('{0}:{1:00}:{2:00}' -f [int][Math]::Floor($t.TotalHours), $t.Minutes, $t.Seconds) }
+    return ('{0}:{1:00}' -f [int][Math]::Floor($t.TotalMinutes), $t.Seconds)
+}
+
+function Update-VideoBarIcons {
+    if (-not $videoBar) { return }
+    $vPlayButton.Content = if ($script:userPaused) { $script:glyphPlay } else { $script:glyphPause }
+    $vSoundButton.Content = if ($script:videoMuted) { $script:glyphMute } else { $script:glyphSound }
+    $vFullButton.Content = if ($script:isFullscreen) { $script:glyphUnfull } else { $script:glyphFull }
+    $vFullButton.ToolTip = if ($script:isFullscreen) { 'Exit fullscreen (F / Esc)' } else { 'Fullscreen (F)' }
+}
+
+function Reset-SeekBar {
+    if (-not $vSeek) { return }
+    $script:seekSyncing = $true
+    try { $vSeek.Maximum = 1; $vSeek.Value = 0 } finally { $script:seekSyncing = $false }
+    $vTimeText.Text = '0:00 / 0:00'
+}
+
+function Get-VideoDuration {
+    try {
+        if ($finalVideo.NaturalDuration.HasTimeSpan) { return [double]$finalVideo.NaturalDuration.TimeSpan.TotalSeconds }
+    } catch {}
+    return 0.0
+}
+
+function Update-SeekBar {
+    if (-not $vSeek -or -not $script:hasFinalVideo) { return }
+    $dur = Get-VideoDuration
+    $pos = 0.0
+    try { $pos = [double]$finalVideo.Position.TotalSeconds } catch {}
+    if ($dur -gt 0) { $pos = [Math]::Min($pos, $dur) }
+    if (-not $script:seekDragging) {
+        $script:seekSyncing = $true
+        try {
+            $vSeek.Maximum = [Math]::Max(0.001, $dur)
+            $vSeek.Value = $pos
+        } finally { $script:seekSyncing = $false }
+    } else {
+        $pos = [double]$vSeek.Value
+    }
+    $vTimeText.Text = (Format-VideoTime $pos) + ' / ' + (Format-VideoTime $dur)
+}
+
+function Update-VideoBarLayout {
+    if (-not $videoBar) { return }
+    $w = [double]$previewWrap.ActualWidth
+    $vTimeText.Visibility = if ($w -le 0 -or $w -ge 230) { 'Visible' } else { 'Collapsed' }
+}
+
+function Show-VideoBar {
+    if (-not $videoBar -or -not $script:hasFinalVideo -or -not (Test-PreviewNeeded)) { return }
+    $previewWrap.Cursor = $null
+    if ($videoBar.Visibility -ne [System.Windows.Visibility]::Visible) {
+        $videoBar.Visibility = 'Visible'
+        Update-VideoBarIcons
+        Update-VideoBarLayout
+        Update-SeekBar
+        $seekTimer.Start()
+    }
+    # Restart the auto-hide countdown on every mouse move.
+    $barHideTimer.Stop(); $barHideTimer.Start()
+}
+
+function Hide-VideoBar {
+    if (-not $videoBar) { return }
+    if ($barHideTimer) { $barHideTimer.Stop() }
+    if ($seekTimer) { $seekTimer.Stop() }
+    $videoBar.Visibility = 'Collapsed'
+    # Fullscreen: hide the cursor too while it rests over the video.
+    if ($script:isFullscreen -and $script:hasFinalVideo) { $previewWrap.Cursor = [System.Windows.Input.Cursors]::None }
+}
+
+function Switch-VideoSound {
+    if (-not $script:hasFinalVideo) { return }
+    $script:videoMuted = -not $script:videoMuted
+    try { $finalVideo.IsMuted = $script:videoMuted } catch {}
+    Update-VideoBarIcons
+}
+
+function Set-WindowCornerRound([bool]$round) {
+    try {
+        $hwnd = Get-WindowHandle
+        if ($hwnd -ne [IntPtr]::Zero) {
+            $pref = if ($round) { 2 } else { 1 }   # DWMWCP_ROUND / DWMWCP_DONOTROUND
+            [void][SlimyNative]::DwmSetWindowAttribute($hwnd, 33, [ref]$pref, 4)
+        }
+    } catch {}
+}
+
+# Full bounds (taskbar included) of the widget's monitor, in WPF DIPs.
+function Get-MonitorBoundsDip {
+    try {
+        $hwnd = Get-WindowHandle
+        $src = [System.Windows.PresentationSource]::FromVisual($window)
+        if ($hwnd -ne [IntPtr]::Zero -and $src -and $src.CompositionTarget) {
+            $b = [System.Windows.Forms.Screen]::FromHandle($hwnd).Bounds
+            $m = $src.CompositionTarget.TransformFromDevice
+            $tl = $m.Transform([System.Windows.Point]::new($b.Left, $b.Top))
+            $br = $m.Transform([System.Windows.Point]::new($b.Right, $b.Bottom))
+            return [System.Windows.Rect]::new($tl, $br)
+        }
+    } catch {}
+    return [System.Windows.Rect]::new(0, 0, [System.Windows.SystemParameters]::PrimaryScreenWidth, [System.Windows.SystemParameters]::PrimaryScreenHeight)
+}
+
+# Fullscreen = this widget itself, stretched over its monitor with only the
+# video left. (The MediaElement stays where it is, so playback never restarts.)
+function Enter-VideoFullscreen {
+    try {
+        if ($script:isFullscreen -or $script:isMini -or -not $script:hasFinalVideo) { return }
+        $w = [double]$window.ActualWidth;  if ($w -le 0) { $w = [double]$window.Width }
+        $h = [double]$window.ActualHeight; if ($h -le 0) { $h = [double]$window.Height }
+        $script:fsRestore = [PSCustomObject]@{
+            Left = [double]$window.Left; Top = [double]$window.Top; Width = $w; Height = $h
+            MinWidth = [double]$window.MinWidth; MinHeight = [double]$window.MinHeight
+            RootPadding = $rootBorder.Padding; RootCorner = $rootBorder.CornerRadius; RootThick = $rootBorder.BorderThickness
+            PvMargin = $previewWrap.Margin; PvCorner = $previewWrap.CornerRadius; PvThick = $previewWrap.BorderThickness
+            PvBackground = $previewWrap.Background
+        }
+        $script:isFullscreen = $true
+
+        foreach ($el in @($timerBox, $statsBox, $progress, $controlsPanel, $historyWrap, $bottomPanel, $miniButton, $closeButton)) {
+            if ($el) { $el.Visibility = 'Collapsed' }
+        }
+        $rootBorder.Padding = [System.Windows.Thickness]::new(0)
+        $rootBorder.CornerRadius = [System.Windows.CornerRadius]::new(0)
+        $rootBorder.BorderThickness = [System.Windows.Thickness]::new(0)
+        $previewWrap.Margin = [System.Windows.Thickness]::new(0)
+        $previewWrap.CornerRadius = [System.Windows.CornerRadius]::new(0)
+        $previewWrap.BorderThickness = [System.Windows.Thickness]::new(0)
+        $previewWrap.Background = [System.Windows.Media.Brushes]::Black
+
+        $window.ResizeMode = 'NoResize'
+        $window.MinWidth = 0
+        $window.MinHeight = 0
+        $window.Topmost = $true
+        Set-WindowCornerRound $false
+        $r = Get-MonitorBoundsDip
+        Set-WindowRect $r.Left $r.Top $r.Width $r.Height
+        try { [void]$window.Activate(); [void]$window.Focus() } catch {}
+
+        Update-VideoBarIcons
+        Update-VideoBarLayout
+        Show-VideoBar
+    } catch {
+        try { ('Fullscreen enter failed: ' + $_.Exception.Message) | Add-Content -Encoding UTF8 $script:logPath } catch {}
+    }
+}
+
+function Exit-VideoFullscreen {
+    try {
+        if (-not $script:isFullscreen) { return }
+        $script:isFullscreen = $false
+        $r = $script:fsRestore
+
+        $rootBorder.Padding = $r.RootPadding
+        $rootBorder.CornerRadius = $r.RootCorner
+        $rootBorder.BorderThickness = $r.RootThick
+        $previewWrap.Margin = $r.PvMargin
+        $previewWrap.CornerRadius = $r.PvCorner
+        $previewWrap.BorderThickness = $r.PvThick
+        $previewWrap.Background = $r.PvBackground
+        $previewWrap.Cursor = $null
+
+        $window.Topmost = [bool]$topmostToggle.IsChecked
+        $window.ResizeMode = 'CanResize'
+        Set-WindowCornerRound $true
+        $window.MinWidth = 0
+        $window.MinHeight = 0
+        Set-WindowRect $r.Left $r.Top $r.Width $r.Height
+        $window.MinWidth = $r.MinWidth
+        $window.MinHeight = $r.MinHeight
+
+        foreach ($el in @($timerBox, $controlsPanel, $bottomPanel, $miniButton, $closeButton)) {
+            if ($el) { $el.Visibility = 'Visible' }
+        }
+        Update-TimerVisibility
+        Update-PreviewVisibility
+        Update-ResponsiveTypography
+        Update-HistoryTypography
+        Update-VideoBarIcons
+        Update-VideoBarLayout
+    } catch {
+        try { ('Fullscreen exit failed: ' + $_.Exception.Message) | Add-Content -Encoding UTF8 $script:logPath } catch {}
+    }
+}
+
+function Switch-VideoFullscreen {
+    if ($script:isFullscreen) { Exit-VideoFullscreen } else { Enter-VideoFullscreen }
+}
+
+# Position/time refresh, only while the bar is visible.
+$seekTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$seekTimer.Interval = [TimeSpan]::FromMilliseconds(200)
+$seekTimer.Add_Tick({ Update-SeekBar })
+
+# Auto-hide after the mouse rests; stays while paused, dragging, or over the bar.
+$barHideTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$barHideTimer.Interval = [TimeSpan]::FromMilliseconds(2500)
+$barHideTimer.Add_Tick({
+    if ($script:seekDragging -or $script:userPaused -or $videoBar.IsMouseOver) { return }
+    Hide-VideoBar
+})
 
 function Update-IdleMode {
     # Minimized: slow polling and stop the flip animation entirely.
@@ -797,6 +1195,7 @@ function Focus-ComfyUITab {
 }
 
 function Set-PeepSoundState([bool]$enabled) {
+    if (-not (Test-ServerReachable)) { return }
     try {
         $body = @{ peep_sound = $enabled } | ConvertTo-Json -Compress
         Invoke-RestMethod -Uri $controlUrl -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 2 | Out-Null
@@ -808,6 +1207,7 @@ function Set-PeepSoundState([bool]$enabled) {
 }
 
 function Set-TimerVisibleState([bool]$enabled) {
+    if (-not (Test-ServerReachable)) { return }
     try {
         $body = @{ timer_visible = $enabled } | ConvertTo-Json -Compress
         Invoke-RestMethod -Uri $controlUrl -Method Post -ContentType 'application/json' -Body $body -TimeoutSec 2 | Out-Null
@@ -829,6 +1229,10 @@ function Clear-FinalVideo {
     $script:videoPlaying = $false
     $script:userPaused = $false
     if ($pauseBadge) { $pauseBadge.Visibility = 'Collapsed' }
+    $script:seekDragging = $false
+    Hide-VideoBar
+    # A new queue cleared the video: leave fullscreen instead of showing an empty screen.
+    if ($script:isFullscreen) { Exit-VideoFullscreen }
 }
 
 function Set-FinalVideo($asset) {
@@ -842,6 +1246,9 @@ function Set-FinalVideo($asset) {
         if ($script:hasFinalVideo -and $script:finalVideoKey -eq $key) { return }
 
         try { $finalVideo.Stop() } catch {}
+        $finalVideo.IsMuted = $script:videoMuted
+        $finalVideo.Volume = 1.0
+        Reset-SeekBar
         $finalVideo.Source = [Uri]$url
         $finalVideo.Visibility = 'Visible'
         $previewImage.Source = $null
@@ -860,27 +1267,95 @@ function Set-FinalVideo($asset) {
     }
 }
 
-function Get-JsonState {
-    $req = [System.Net.HttpWebRequest]::Create($stateUrl)
-    $req.Method = 'GET'
-    $req.Timeout = 350
-    $req.ReadWriteTimeout = 350
-    $req.KeepAlive = $true
-    $req.CachePolicy = [System.Net.Cache.RequestCachePolicy]::new([System.Net.Cache.RequestCacheLevel]::NoCacheNoStore)
-    $resp = $req.GetResponse()
+function Start-StatePollIfDue {
+    # Fire the next mirror_state request in the background (never blocks the UI thread).
+    if ($null -ne $script:pollTask) { return }
+    if ([DateTime]::UtcNow -lt $script:nextPollAt) { return }
+    try { $script:pollTask = $script:httpClient.GetAsync($stateUrl) } catch { $script:pollTask = $null }
+}
+
+function Receive-JsonState {
+    # Returns the parsed state once the background request has finished, $null while
+    # it is still in flight (or none was due). Failures are thrown for the caller.
+    $task = $script:pollTask
+    if ($null -eq $task -or -not $task.IsCompleted) { return $null }
+    $script:pollTask = $null
+    if ($task.IsCanceled) { throw [System.TimeoutException]::new('mirror_state timed out') }
+    if ($task.IsFaulted) { throw $task.Exception.GetBaseException() }
+    $resp = $task.Result
     try {
-        $sr = [IO.StreamReader]::new($resp.GetResponseStream())
-        try { return ($sr.ReadToEnd() | ConvertFrom-Json) } finally { $sr.Dispose() }
+        if (-not $resp.IsSuccessStatusCode) {
+            throw [System.Net.Http.HttpRequestException]::new(('HTTP {0} from mirror_state' -f [int]$resp.StatusCode))
+        }
+        # GetAsync buffers the body by default, so this read is immediate.
+        $json = $resp.Content.ReadAsStringAsync().Result
     } finally { $resp.Dispose() }
+    return ($json | ConvertFrom-Json)
+}
+
+function Register-PollSuccess {
+    $script:connFailCount = 0
+    $script:connTimeoutCount = 0
+    if ($script:connState -ne 'ok') {
+        if ($script:connState -ne 'unknown') {
+            try { ('{0} ComfyUI reconnected' -f (Get-Date -Format o)) | Add-Content -Encoding UTF8 $script:logPath } catch {}
+        }
+        $script:connState = 'ok'
+    }
+}
+
+function Register-PollFailure($err) {
+    $ex = $err.Exception
+    $isTimeout = $false
+    $isMissing = $false
+    for ($e = $ex; $null -ne $e; $e = $e.InnerException) {
+        if ($e -is [System.TimeoutException] -or $e -is [System.Threading.Tasks.TaskCanceledException]) { $isTimeout = $true }
+        if ($e -is [System.Net.WebException] -and $e.Status -eq [System.Net.WebExceptionStatus]::Timeout) { $isTimeout = $true }
+        if ($e.Message -match 'HTTP 404') { $isMissing = $true }
+    }
+
+    if ($isTimeout -and $script:connState -eq 'ok') {
+        # A short stall is normal while ComfyUI is busy generating: keep the last good
+        # state and poll again right away. Only a long run of timeouts counts as down.
+        $script:connTimeoutCount++
+        if ($script:connTimeoutCount -lt $script:pollTimeoutLimit) { return }
+    }
+
+    $newState = if ($isMissing) { 'missing' } else { 'down' }
+    if ($script:connState -ne $newState) {
+        $script:connState = $newState
+        try { ('{0} State poll failed ({1}): {2} -- retrying with backoff' -f (Get-Date -Format o), $newState, $ex.Message) | Add-Content -Encoding UTF8 $script:logPath } catch {}
+    }
+    $script:isRunning = $false
+    Update-StatusText $(if ($isMissing) { 'missing' } else { 'disconnected' })
+
+    $i = [Math]::Min($script:connFailCount, $script:pollBackoffMs.Count - 1)
+    $script:nextPollAt = [DateTime]::UtcNow.AddMilliseconds($script:pollBackoffMs[$i])
+    $script:connFailCount++
+}
+
+function Test-ServerReachable {
+    # Desktop -> browser commands are pointless (and would block up to 2 s) while down.
+    return ($script:connState -eq 'ok')
 }
 
 function Load-Preview([int]$version) {
-    $wc = $null
     $mem = $null
     try {
-        $wc = [System.Net.WebClient]::new()
-        $wc.Headers['Cache-Control'] = 'no-cache'
-        $bytes = $wc.DownloadData($previewUrl + '?v=' + $version + '&t=' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds())
+        if (-not (Test-ServerReachable)) { return 'error' }
+        # Shared HttpClient: capped at 3 s (WebClient's default was 100 s, which froze
+        # the window if ComfyUI went away mid-download).
+        $resp = $script:httpClient.GetAsync($previewUrl + '?v=' + $version + '&t=' + [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()).GetAwaiter().GetResult()
+        try {
+            if ([int]$resp.StatusCode -eq 404) {
+                Update-StatusText 'normal'
+                return 'waiting'
+            }
+            if (-not $resp.IsSuccessStatusCode) {
+                throw [System.Net.Http.HttpRequestException]::new(('HTTP {0} from mirror_preview' -f [int]$resp.StatusCode))
+            }
+            $bytes = $resp.Content.ReadAsByteArrayAsync().GetAwaiter().GetResult()
+        } finally { $resp.Dispose() }
         if ($null -eq $bytes -or $bytes.Length -le 0) { return 'waiting' }
 
         $mem = [System.IO.MemoryStream]::new([byte[]]$bytes, $false)
@@ -900,17 +1375,6 @@ function Load-Preview([int]$version) {
         Show-PreviewFrame
         Update-StatusText 'normal'
         return 'ok'
-    } catch [System.Net.WebException] {
-        $resp = $_.Exception.Response
-        $code = if ($resp -and $resp -is [System.Net.HttpWebResponse]) { [int]$resp.StatusCode } else { 0 }
-        if ($code -eq 404) {
-            Update-StatusText 'normal'
-            return 'waiting'
-        }
-        $msg = $_.Exception.Message
-        try { ('Preview v{0} load failed: {1}' -f $version, $msg) | Add-Content -Encoding UTF8 $script:logPath } catch {}
-        Update-StatusText 'preview_error'
-        return 'error'
     } catch {
         $msg = $_.Exception.Message
         try { ('Preview v{0} load failed: {1}' -f $version, $msg) | Add-Content -Encoding UTF8 $script:logPath } catch {}
@@ -918,7 +1382,6 @@ function Load-Preview([int]$version) {
         return 'error'
     } finally {
         if ($mem) { $mem.Dispose() }
-        if ($wc) { $wc.Dispose() }
     }
 }
 
@@ -1016,6 +1479,157 @@ if ($miniButton) {
     $miniButton.Add_Click({ Set-MiniMode (-not $script:isMini) })
 }
 
+# ── Force stop ───────────────────────────────────────────────────────────────
+# The server waits up to the grace period for the normal interrupt, so the POST runs
+# in the background (HttpClient task) and a small timer collects the result: the
+# window never freezes while ComfyUI is stopping.
+$script:stopTask = $null
+$script:stopMsg = ''
+$script:stopMsgUntil = [DateTime]::MinValue
+$script:stopBrushActive  = New-FrozenBrush 255 0xC6 0x28 0x28
+$script:stopBrushIdle    = New-FrozenBrush 255 0x3A 0x1A 0x1C
+$script:stopBrushBusy    = New-FrozenBrush 255 0xE0 0x8A 0x00
+$script:stopFgActive     = New-FrozenBrush 255 0xFF 0xFF 0xFF
+$script:stopFgIdle       = New-FrozenBrush 255 0x8A 0x6E 0x72
+
+function Update-StopButton {
+    if (-not $stopButton) { return }
+    $busy = $null -ne $script:stopTask
+    if ($busy) {
+        $stopButton.Background = $script:stopBrushBusy
+        $stopButton.Foreground = $script:stopFgActive
+        $stopButtonText.Text = 'STOPPING…'
+    } elseif ($script:isRunning) {
+        $stopButton.Background = $script:stopBrushActive
+        $stopButton.Foreground = $script:stopFgActive
+        $stopButtonText.Text = '■ STOP'
+    } else {
+        $stopButton.Background = $script:stopBrushIdle
+        $stopButton.Foreground = $script:stopFgIdle
+        $stopButtonText.Text = '■ STOP'
+    }
+}
+
+function Set-StopMessage([string]$msg) {
+    $script:stopMsg = $msg
+    $script:stopMsgUntil = [DateTime]::UtcNow.AddSeconds(4)
+    Update-StatusText
+}
+
+function Start-ForceStop {
+    if ($null -ne $script:stopTask) { return }
+    if (-not (Test-ServerReachable)) { Set-StopMessage 'Not connected'; return }
+    try {
+        $body = '{"grace":' + ([string]::Format([System.Globalization.CultureInfo]::InvariantCulture, '{0}', $script:forceStopGraceSec)) + '}'
+        $content = [System.Net.Http.StringContent]::new($body, [System.Text.Encoding]::UTF8, 'application/json')
+        $script:stopTask = $script:httpClient.PostAsync($forceStopUrl, $content)
+        Update-StopButton
+        $stopTimer.Start()
+    } catch {
+        $script:stopTask = $null
+        Set-StopMessage 'Stop failed'
+        try { ((Get-Date -Format o) + ' Force stop POST: ' + $_.Exception.Message) | Add-Content -Encoding UTF8 $script:logPath } catch {}
+    }
+}
+
+$stopTimer = [System.Windows.Threading.DispatcherTimer]::new()
+$stopTimer.Interval = [TimeSpan]::FromMilliseconds(100)
+$stopTimer.Add_Tick({
+    $task = $script:stopTask
+    if ($null -eq $task) { $stopTimer.Stop(); return }
+    if (-not $task.IsCompleted) { return }
+    $script:stopTask = $null
+    $stopTimer.Stop()
+    $msg = 'Stop failed'
+    try {
+        if ($task.IsCanceled) { throw [System.TimeoutException]::new('force_interrupt timed out') }
+        if ($task.IsFaulted) { throw $task.Exception.GetBaseException() }
+        $resp = $task.Result
+        try {
+            if ([int]$resp.StatusCode -eq 404) {
+                $msg = 'STOP unsupported'   # ComfyUI side is an older CueTimer
+            } else {
+                $r = $resp.Content.ReadAsStringAsync().Result | ConvertFrom-Json
+                switch ([string]$r.status) {
+                    'idle'        { $msg = 'No job' }
+                    'interrupted' { $msg = 'Stopped' }
+                    'forced'      { $msg = 'Force stopped' }
+                    default       { $msg = 'Stop failed' }
+                }
+                if ($msg -eq 'Stop failed' -and $r.message) {
+                    try { ((Get-Date -Format o) + ' Force stop: ' + [string]$r.message) | Add-Content -Encoding UTF8 $script:logPath } catch {}
+                }
+            }
+        } finally { $resp.Dispose() }
+    } catch {
+        try { ((Get-Date -Format o) + ' Force stop: ' + $_.Exception.Message) | Add-Content -Encoding UTF8 $script:logPath } catch {}
+    }
+    Set-StopMessage $msg
+    Update-StopButton
+})
+
+if ($stopButton) {
+    $stopButton.Add_Click({ Start-ForceStop })
+    Update-StopButton
+}
+
+# ── Video bar events ─────────────────────────────────────────────────────────
+if ($videoBar) {
+    $vPlayButton.Add_Click({ [void](Switch-VideoPause); Show-VideoBar })
+    $vSoundButton.Add_Click({ Switch-VideoSound; Show-VideoBar })
+    $vFullButton.Add_Click({ Switch-VideoFullscreen })
+
+    # User seeks (click on the track or thumb drag). Code-driven updates set seekSyncing.
+    $vSeek.Add_ValueChanged({
+        if ($script:seekSyncing -or -not $script:hasFinalVideo) { return }
+        try { $finalVideo.Position = [TimeSpan]::FromSeconds([double]$vSeek.Value) } catch {}
+        Update-SeekBar
+    })
+    # Pause decoding while scrubbing (like a browser), resume on release.
+    $vSeek.AddHandler([System.Windows.Controls.Primitives.Thumb]::DragStartedEvent,
+        [System.Windows.Controls.Primitives.DragStartedEventHandler]{
+            $script:seekDragging = $true
+            if ($script:videoPlaying) {
+                try { $finalVideo.Pause() } catch {}
+                $script:videoPlaying = $false
+            }
+        })
+    $vSeek.AddHandler([System.Windows.Controls.Primitives.Thumb]::DragCompletedEvent,
+        [System.Windows.Controls.Primitives.DragCompletedEventHandler]{
+            $script:seekDragging = $false
+            try { $finalVideo.Position = [TimeSpan]::FromSeconds([double]$vSeek.Value) } catch {}
+            Update-VideoPlayback
+            Update-SeekBar
+            Show-VideoBar
+        })
+
+    $previewWrap.Add_MouseMove({ Show-VideoBar })
+    $previewWrap.Add_MouseLeave({
+        if (-not $script:seekDragging -and -not $script:userPaused) { Hide-VideoBar }
+    })
+    $previewWrap.Add_SizeChanged({ Update-VideoBarLayout })
+}
+if ($finalVideo) {
+    $finalVideo.Add_MediaOpened({ Update-SeekBar })
+}
+
+# Keyboard: Space = play/pause, M = sound, F = fullscreen, Esc = leave fullscreen.
+$window.Add_PreviewKeyDown({
+    param($sender, $e)
+    try {
+        $k = $e.Key.ToString()
+        if ($k -eq 'Escape' -and $script:isFullscreen) {
+            Exit-VideoFullscreen; $e.Handled = $true; return
+        }
+        if (-not $script:hasFinalVideo -or -not (Test-PreviewNeeded)) { return }
+        switch ($k) {
+            'Space' { [void](Switch-VideoPause); Show-VideoBar; $e.Handled = $true }
+            'M'     { Switch-VideoSound; Show-VideoBar; $e.Handled = $true }
+            'F'     { Switch-VideoFullscreen; $e.Handled = $true }
+        }
+    } catch {}
+})
+
 $window.Add_SourceInitialized({
     try {
         $hwnd = ([System.Windows.Interop.WindowInteropHelper]::new($window)).Handle
@@ -1029,7 +1643,7 @@ $window.Add_SourceInitialized({
 $window.Add_SizeChanged({ Update-ResponsiveTypography; Update-HistoryTypography })
 # Minimize / restore: drop to near-idle while minimized, resume on restore.
 $window.Add_StateChanged({ Update-IdleMode })
-if ($previewWrap) { $previewWrap.ToolTip = 'Click: play / pause video   Double-click: mini mode' }
+if ($previewWrap) { $previewWrap.ToolTip = 'Click: play / pause video   Double-click: mini mode (fullscreen: back to widget)' }
 $window.Add_Loaded({ Update-ResponsiveTypography })
 
 $pollTimer = [System.Windows.Threading.DispatcherTimer]::new()
@@ -1038,8 +1652,14 @@ $pollTimer.Add_Tick({
     if ($script:pollBusy) { return }
     $script:pollBusy = $true
     try {
-        $s = Get-JsonState
+        $s = Receive-JsonState
+        if ($null -eq $s) { return }   # still in flight / not due yet (finally schedules the next one)
+        Register-PollSuccess
         $script:isRunning = [bool]$s.running
+        Update-StopButton
+        # Nothing moves between runs, so idle polling can be slower; while generating
+        # (or minimized, handled by the timer interval) keep the normal cadence.
+        $script:nextPollAt = if ($script:isRunning) { [DateTime]::MinValue } else { [DateTime]::UtcNow.AddMilliseconds($script:pollReadyMs) }
         Update-StatusText 'normal'
         $timerValue = if ($s.timer) { [string]$s.timer } else { '00:00:000' }
         $timerParts = $timerValue -split ':', 3
@@ -1131,34 +1751,14 @@ $pollTimer.Add_Tick({
             }
         }
     } catch {
-        # A short mirror-state timeout is expected while ComfyUI is busy generating.
-        # Keep the last good state and do not treat that as an error/disconnect.
-        $isExpectedTimeout = $false
-        $ex = $_.Exception
-        while ($null -ne $ex) {
-            if ($ex -is [System.Net.WebException]) {
-                if ($ex.Status -eq [System.Net.WebExceptionStatus]::Timeout) {
-                    $isExpectedTimeout = $true
-                    break
-                }
-            }
-            $ex = $ex.InnerException
-        }
-        if (-not $isExpectedTimeout) {
-            $msg = [string]$_.Exception.Message
-            if ($msg -match '(?i)timeout|timed out|タイムアウト') {
-                $isExpectedTimeout = $true
-            }
-        }
-
-        if (-not $isExpectedTimeout) {
-            Update-StatusText 'disconnected'
-            try { ('State poll failed: ' + $_.Exception.Message) | Add-Content -Encoding UTF8 $script:logPath } catch {}
-        }
+        # Timeouts while busy are tolerated; real failures back off (see Register-PollFailure).
+        Register-PollFailure $_
     } finally {
+        Start-StatePollIfDue
         $script:pollBusy = $false
     }
 })
+Start-StatePollIfDue
 $pollTimer.Start()
 
 
@@ -1170,6 +1770,15 @@ $window.Add_PreviewMouseLeftButtonDown({
         if ($e.LeftButton -ne [System.Windows.Input.MouseButtonState]::Pressed) { return }
 
         $src = $e.OriginalSource
+
+        # Video bar buttons / seek slider handle their own clicks.
+        if ($videoBar -and $videoBar.Visibility -eq [System.Windows.Visibility]::Visible) {
+            $cur = $src
+            while ($null -ne $cur) {
+                if ($cur -eq $videoBar) { return }
+                try { $cur = [System.Windows.Media.VisualTreeHelper]::GetParent($cur) } catch { break }
+            }
+        }
 
         # Preview area keeps normal drag behavior. Only a completed double-click
         # switches to the existing mini mode.
@@ -1186,8 +1795,18 @@ $window.Add_PreviewMouseLeftButtonDown({
             if (([DateTime]::UtcNow - $script:clickToggledAt).TotalMilliseconds -lt 800) {
                 $script:userPaused = -not $script:userPaused
                 $script:clickToggledAt = [DateTime]::MinValue
+                Update-VideoPlayback
             }
-            Set-MiniMode $true
+            # In fullscreen a double-click goes back to the widget (like a browser).
+            if ($script:isFullscreen) { Exit-VideoFullscreen } else { Set-MiniMode $true }
+            return
+        }
+
+        # Fullscreen: nothing to drag, a click is just play/pause.
+        if ($script:isFullscreen) {
+            $e.Handled = $true
+            if ($inPreview -and (Switch-VideoPause)) { $script:clickToggledAt = [DateTime]::UtcNow }
+            Show-VideoBar
             return
         }
 
@@ -1256,8 +1875,8 @@ $window.Add_SourceInitialized({
     $hook = [System.Windows.Interop.HwndSourceHook]{
         param($hWnd, $msg, $wParam, $lParam, [ref]$handled)
         if ($msg -ne 0x0084) { return [IntPtr]::Zero }
-        if ($script:isMini) {
-            # Mini widget can't be resized anyway: treat the whole window, edges
+        if ($script:isMini -or $script:isFullscreen) {
+            # Mini widget / fullscreen can't be resized anyway: treat the whole window, edges
             # included, as client so a double-click on the frame also restores it.
             $handled.Value = $true
             return [IntPtr]1
@@ -1291,7 +1910,8 @@ $window.Add_SourceInitialized({
 })
 
 $window.Add_Closed({
-    $pollTimer.Stop(); $flipTimer.Stop(); Clear-FinalVideo
+    $pollTimer.Stop(); $flipTimer.Stop(); $seekTimer.Stop(); $barHideTimer.Stop(); Clear-FinalVideo
+    try { $script:httpClient.Dispose() } catch {}
 })
 
 [void]$window.ShowDialog()

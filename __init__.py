@@ -2,10 +2,7 @@ import asyncio
 import json
 import os
 import platform
-import smtplib
-import ssl
 import subprocess
-from email.mime.text import MIMEText
 
 import folder_paths
 from aiohttp import web
@@ -13,27 +10,18 @@ from server import PromptServer
 
 from .Slimy_CueTimer import NODE_CLASS_MAPPINGS, NODE_DISPLAY_NAME_MAPPINGS
 from .video_preview_patch import install as install_video_preview_patch
+from .force_interrupt import install as install_force_interrupt
 
 install_video_preview_patch()
+
+try:
+    install_force_interrupt()
+except Exception as _e:  # 強制中止が使えなくても CueTimer 本体は動かす
+    print(f"[Slimy_CueTimer] force interrupt disabled: {_e}")
 
 WEB_DIRECTORY = "web"
 
 __all__ = ["NODE_CLASS_MAPPINGS", "NODE_DISPLAY_NAME_MAPPINGS"]
-
-
-# ---------------------------------------------------------------------------
-# Feature flags
-# ---------------------------------------------------------------------------
-# Personal build: True
-# GitHub/public build: set this ONE flag to False before publishing.
-# When False, the Email UI is hidden, saved Email settings are ignored, and
-# the backend mail endpoint refuses delivery.
-ENABLE_EMAIL = False
-
-
-@PromptServer.instance.routes.get("/slimy/cuetimer/features")
-async def slimy_cuetimer_features(request):
-    return web.json_response({"email": bool(ENABLE_EMAIL)})
 
 
 _TYPE_TO_DIR = {
@@ -515,131 +503,3 @@ async def slimy_cuetimer_desktop(request):
         content_type="text/html",
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
-
-
-# ---------------------------------------------------------------------------
-# Email notification (キュー完了/エラー時に指定アドレスへメール送信)
-# ---------------------------------------------------------------------------
-
-_EMAIL_CONFIG_PATH = os.path.join(os.path.dirname(__file__), "email_config.json")
-
-_EMAIL_CONFIG_TEMPLATE = {
-    "_comment": "SlimyCueTimer からのメール通知用SMTP設定。値を入力して保存してください。"
-                "Gmailの場合はGoogleアカウントの「アプリパスワード」をsmtp_passwordに使用してください。",
-    "smtp_host": "smtp.gmail.com",
-    "smtp_port": 587,
-    "smtp_user": "",
-    "smtp_password": "",
-    "use_tls": True,
-    "use_ssl": False,
-    "from_addr": "",
-}
-
-
-def _ensure_email_config_template():
-    if os.path.isfile(_EMAIL_CONFIG_PATH):
-        return
-    try:
-        with open(_EMAIL_CONFIG_PATH, "w", encoding="utf-8") as f:
-            json.dump(_EMAIL_CONFIG_TEMPLATE, f, indent=2, ensure_ascii=False)
-        print(f"[Slimy_CueTimer] created {_EMAIL_CONFIG_PATH} - please edit SMTP settings to enable email notifications.")
-    except Exception as e:
-        print(f"[Slimy_CueTimer] failed to create email_config.json template: {e}")
-
-
-def _load_email_config():
-    _ensure_email_config_template()
-    try:
-        with open(_EMAIL_CONFIG_PATH, "r", encoding="utf-8") as f:
-            cfg = json.load(f)
-    except Exception as e:
-        print(f"[Slimy_CueTimer] failed to read email_config.json: {e}")
-        return None
-    # 環境変数が設定されていればそちらを優先（パスワードをファイルに残したくない場合用）
-    cfg["smtp_host"]     = os.environ.get("SLIMY_SMTP_HOST", cfg.get("smtp_host"))
-    cfg["smtp_port"]     = os.environ.get("SLIMY_SMTP_PORT", cfg.get("smtp_port"))
-    cfg["smtp_user"]     = os.environ.get("SLIMY_SMTP_USER", cfg.get("smtp_user"))
-    cfg["smtp_password"] = os.environ.get("SLIMY_SMTP_PASSWORD", cfg.get("smtp_password"))
-    cfg["from_addr"]     = os.environ.get("SLIMY_SMTP_FROM", cfg.get("from_addr")) or cfg.get("smtp_user")
-    return cfg
-
-
-_EMAIL_SUBJECTS = {
-    "done":        "\u2705 ComfyUI Queue Complete / \u30ad\u30e5\u30fc\u5b8c\u4e86",
-    "error":       "\u26a0\ufe0f ComfyUI Queue Stopped / \u30ad\u30e5\u30fc\u4e2d\u65ad\u30fberror",
-}
-
-
-def _send_email_sync(cfg, to_addrs, subject, body):
-    host = cfg.get("smtp_host")
-    port = int(cfg.get("smtp_port") or 587)
-    use_ssl = bool(cfg.get("use_ssl"))
-    use_tls = bool(cfg.get("use_tls"))
-    user = cfg.get("smtp_user")
-    password = cfg.get("smtp_password")
-    from_addr = cfg.get("from_addr") or user
-
-    msg = MIMEText(body, "plain", "utf-8")
-    msg["Subject"] = subject
-    msg["From"] = from_addr
-    msg["To"] = ", ".join(to_addrs)
-
-    if use_ssl:
-        with smtplib.SMTP_SSL(host, port, context=ssl.create_default_context()) as server:
-            if user and password:
-                server.login(user, password)
-            server.sendmail(from_addr, to_addrs, msg.as_string())
-    else:
-        with smtplib.SMTP(host, port) as server:
-            if use_tls:
-                server.starttls(context=ssl.create_default_context())
-            if user and password:
-                server.login(user, password)
-            server.sendmail(from_addr, to_addrs, msg.as_string())
-
-
-@PromptServer.instance.routes.post("/slimy/cuetimer/notify_email")
-async def slimy_cuetimer_notify_email(request):
-    """キュー完了(またはエラー/中断)時にJS側から呼ばれ、指定アドレスへメールを送る。"""
-    if not ENABLE_EMAIL:
-        return web.Response(status=403, text="email notification is disabled in this build")
-    try:
-        body = await request.json()
-    except Exception:
-        return web.Response(status=400, text="invalid json")
-
-    to_addrs = body.get("to")
-    if isinstance(to_addrs, str):
-        to_addrs = [to_addrs]
-    to_addrs = [a.strip() for a in (to_addrs or []) if isinstance(a, str) and a.strip()]
-    if not to_addrs:
-        return web.Response(status=400, text="'to' (recipient email address) is required")
-
-    status  = body.get("status", "done")
-    elapsed = body.get("elapsed", "")
-
-    cfg = _load_email_config()
-    if not cfg or not cfg.get("smtp_host") or not cfg.get("smtp_user"):
-        return web.Response(
-            status=500,
-            text=(
-                "SMTP is not configured. Edit "
-                f"{_EMAIL_CONFIG_PATH} and set smtp_host / smtp_user / smtp_password "
-                "(or set SLIMY_SMTP_HOST / SLIMY_SMTP_USER / SLIMY_SMTP_PASSWORD env vars)."
-            ),
-        )
-
-    subject = _EMAIL_SUBJECTS.get(status, "ComfyUI Queue Notification")
-    text_body = (
-        "Slimy_CueTimer からの通知です。\n\n"
-        f"ステータス: {status}\n"
-        f"経過時間: {elapsed}\n"
-    )
-
-    loop = asyncio.get_event_loop()
-    try:
-        await loop.run_in_executor(None, _send_email_sync, cfg, to_addrs, subject, text_body)
-    except Exception as e:
-        return web.Response(status=500, text=f"failed to send email: {e}")
-
-    return web.json_response({"ok": True, "to": to_addrs})

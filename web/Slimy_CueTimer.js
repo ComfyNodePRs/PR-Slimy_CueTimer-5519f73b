@@ -1,27 +1,6 @@
 import { app } from "/scripts/app.js";
 import { api } from "/scripts/api.js";
 
-// Server-side single-source feature flags. Email defaults OFF until the
-// backend explicitly reports it enabled, so public builds fail closed.
-let SLIMY_EMAIL_ENABLED = false;
-let _slimyFeatureFlagsPromise = null;
-async function slimyLoadFeatureFlags() {
-    if (_slimyFeatureFlagsPromise) return _slimyFeatureFlagsPromise;
-    _slimyFeatureFlagsPromise = (async () => {
-        try {
-            const res = await api.fetchApi("/slimy/cuetimer/features", { cache: "no-store" });
-            if (res.ok) {
-                const flags = await res.json();
-                SLIMY_EMAIL_ENABLED = flags?.email === true;
-            }
-        } catch (e) {
-            SLIMY_EMAIL_ENABLED = false;
-        }
-        return SLIMY_EMAIL_ENABLED;
-    })();
-    return _slimyFeatureFlagsPromise;
-}
-
 const FONT_ID    = "slimy-cue-timer-font";
 const FONT_FACE  = "Orbitron";
 const MAX_HISTORY = 100;
@@ -479,33 +458,6 @@ const SlimyNotify = {
     },
 };
 
-// --- Email Notification ---
-// キュー完了/エラー時に、Emailチェックボックスが有効かつアドレスが設定されている
-// ノードの分だけ、サーバー側(/slimy/cuetimer/notify_email)経由でメールを送信する。
-// SMTP接続は行わずAPI経由で行うため、実際の送信はComfyUIサーバー側(__init__.py)が担う。
-async function slimySendEmailNotify(type, timeStr) {
-    if (!SLIMY_EMAIL_ENABLED) return;
-    const addrs = new Set();
-    for (const node of GlobalTimer.activeNodes) {
-        if (node.properties.emailNotifyEnabled && node.properties.emailAddress) {
-            addrs.add(String(node.properties.emailAddress).trim());
-        }
-    }
-    if (addrs.size === 0) return;
-    try {
-        const res = await api.fetchApi("/slimy/cuetimer/notify_email", {
-            method: "POST",
-            headers: { "Content-Type": "application/json" },
-            body: JSON.stringify({ to: [...addrs], status: type, elapsed: timeStr }),
-        });
-        if (!res.ok) {
-            console.warn("[Slimy_CueTimer] email notify failed:", await res.text());
-        }
-    } catch (err) {
-        console.warn("[Slimy_CueTimer] email notify failed:", err);
-    }
-}
-
 function playPeepPreviewBeep() {
     try {
         const ctx = new (window.AudioContext || window.webkitAudioContext)();
@@ -557,6 +509,45 @@ function slimyMaybeClearVRAM() {
     if (vramEnabled) slimyClearVRAM();
 }
 
+// --- Force Stop ---
+// 標準の中止はステップの区切りまで止まらないため、サーバー側(force_interrupt.py)で
+// 「まず通常の中止 → 猶予内に止まらなければ実行スレッドへ例外を注入」して止める。
+const FORCE_STOP_GRACE_SEC = 1.0;   // 通常の中止を待つ秒数。過ぎたら強制
+const SlimyForceStop = {
+    busy: false,
+
+    _toast(severity, summary, detail) {
+        const t = app.extensionManager?.toast;
+        if (t?.add) t.add({ severity, summary, detail, life: 3000 });
+        else console.log(`[Slimy_CueTimer] ${summary} ${detail ?? ""}`);
+    },
+
+    async run() {
+        if (this.busy) return;
+        this.busy = true;
+        GlobalTimer.activeNodes.forEach(n => n.setDirtyCanvas(true, false));
+        try {
+            const res = await api.fetchApi("/slimy/cuetimer/force_interrupt", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ grace: FORCE_STOP_GRACE_SEC }),
+            });
+            const j = await res.json().catch(() => ({ status: "error", message: `HTTP ${res.status}` }));
+            switch (j.status) {
+                case "idle":        this._toast("info", "実行中のジョブはありません"); break;
+                case "interrupted": this._toast("success", "中止しました"); break;
+                case "forced":      this._toast("warn", "強制中止しました", "モデルはアンロードされます"); break;
+                default:            this._toast("error", "強制中止に失敗", j.message ?? "");
+            }
+        } catch (e) {
+            this._toast("error", "強制中止に失敗", String(e));
+        } finally {
+            this.busy = false;
+            GlobalTimer.activeNodes.forEach(n => n.setDirtyCanvas(true, false));
+        }
+    },
+};
+
 // --- Global Timer Manager ---
 const GlobalTimer = {
     startTime: 0,
@@ -594,7 +585,6 @@ const GlobalTimer = {
         const finalTime = this.formatTime(Date.now() - this.startTime);
         const shouldNotify = [...this.activeNodes].some(n => n.properties.notifyEnabled !== false);
         if (shouldNotify) SlimyNotify.send(type, finalTime.str);
-        slimySendEmailNotify(type, finalTime.str);
         this.activeNodes.forEach(node => {
             node._timerStr = finalTime.str;
             node._running  = false;
@@ -622,13 +612,11 @@ const SlimyCueTimerExtension = {
 
     async beforeRegisterNodeDef(nodeType, nodeData) {
         if (nodeData.name !== "Slimy_CueTimer") return;
-        await slimyLoadFeatureFlags();
 
         const origCreated   = nodeType.prototype.onNodeCreated;
         const origRemoved   = nodeType.prototype.onRemoved;
         const origSerialize = nodeType.prototype.onSerialize;
         const origConfigure = nodeType.prototype.onConfigure;
-        const origGetExtraMenuOptions = nodeType.prototype.getExtraMenuOptions;
 
         nodeType.prototype.onNodeCreated = function () {
             origCreated?.apply(this, arguments);
@@ -654,9 +642,9 @@ const SlimyCueTimerExtension = {
             if (this.properties.peepNotifySound === undefined) this.properties.peepNotifySound = true;
             if (this.properties.vramCleanupEnabled === undefined) this.properties.vramCleanupEnabled = true;
             if (this.properties.autoPlayEnabled === undefined) this.properties.autoPlayEnabled = true;
-            if (this.properties.emailNotifyEnabled === undefined) this.properties.emailNotifyEnabled = false;
-            if (this.properties.emailAddress === undefined) this.properties.emailAddress = "";
-            if (!SLIMY_EMAIL_ENABLED) this.properties.emailNotifyEnabled = false;
+            // 廃止したメール通知の設定が古いワークフローに残っていたら消す(保存時に書き出さない)
+            delete this.properties.emailNotifyEnabled;
+            delete this.properties.emailAddress;
             // 旧バージョン(peepPreview / peepOnly)からのマイグレーション
             if (this.properties.timerVisible === undefined) {
                 this.properties.timerVisible = this.properties.peepOnly === true ? false : true;
@@ -918,11 +906,6 @@ const SlimyCueTimerExtension = {
                 this.properties.vramCleanupEnabled !== false,
                 this.properties.autoPlayEnabled !== false,
             ];
-            if (SLIMY_EMAIL_ENABLED) {
-                CB_LABELS.push("Email");
-                CB_COLORS.push("#00d4ff");
-                CB_STATES.push(!!this.properties.emailNotifyEnabled);
-            }
             const CB_FILL     = {
                 "#00ff22": "rgba(0,255,34,0.65)",
                 "#4a9eff": "rgba(74,158,255,0.75)",
@@ -930,7 +913,6 @@ const SlimyCueTimerExtension = {
                 "#ff4fc4": "rgba(255,79,196,0.8)",
                 "#ff6b3d": "rgba(255,107,61,0.8)",
                 "#c084fc": "rgba(192,132,252,0.8)",
-                "#00d4ff": "rgba(0,212,255,0.8)",
             };
 
             // 基準サイズ（フル幅時）でラベル幅を計測し、必要な総幅を求める
@@ -944,8 +926,12 @@ const SlimyCueTimerExtension = {
             const stepsBase = labelWidthsBase.map(lw => CB_SIZE_BASE + 4 + lw);
             const naturalTotalW = stepsBase.reduce((a, b) => a + b, 0) + CB_GAP_BASE * (CB_LABELS.length - 1);
 
+            // 右端に STOP ボタンの幅を確保する
+            const STOP_W_BASE   = 46;
+            const STOP_GAP_BASE = 10;
+
             // ノード幅に収まるよう縮小率を決定（最小0.5倍まで）
-            const availableW = w - PAD * 2;
+            const availableW = w - PAD * 2 - STOP_W_BASE - STOP_GAP_BASE;
             const cbScale = Math.max(0.5, Math.min(1, availableW / naturalTotalW));
 
             const CB_SIZE = CB_SIZE_BASE * cbScale;
@@ -985,6 +971,29 @@ const SlimyCueTimerExtension = {
 
             CB_LABELS.forEach((label, i) => drawCB(cbXs[i], CB_STATES[i], CB_COLORS[i], label));
 
+            // ── Force STOP button (右端) ──
+            {
+                const sw = STOP_W_BASE * Math.max(0.75, cbScale);
+                const sh = Math.max(13, CB_SIZE + 5);
+                const sx = w - PAD - sw;
+                const sy = CB_Y + CB_SIZE / 2 - sh / 2;
+                const busy   = SlimyForceStop.busy;
+                const active = this._running || busy;
+                ctx.fillStyle   = busy ? "rgba(255,170,0,0.85)" : active ? "rgba(220,40,40,0.9)" : "rgba(220,40,40,0.18)";
+                ctx.strokeStyle = active ? "rgba(255,120,120,0.9)" : "rgba(255,80,80,0.35)";
+                ctx.lineWidth   = 1;
+                ctx.beginPath();
+                ctx.roundRect(sx, sy, sw, sh, 3);
+                ctx.fill();
+                ctx.stroke();
+                ctx.fillStyle    = active ? "#fff" : "rgba(255,255,255,0.45)";
+                ctx.font         = `700 ${Math.max(8, 9 * Math.max(0.75, cbScale))}px sans-serif`;
+                ctx.textAlign    = "center";
+                ctx.textBaseline = "middle";
+                ctx.fillText(busy ? "…" : "■ STOP", sx + sw / 2, sy + sh / 2 + 0.5);
+                this._stopBtnRect = { x: sx - 3, y: sy - 4, w: sw + 6, h: sh + 8 };
+            }
+
             ctx.restore();
 
             // ヒットエリアを保存
@@ -1002,7 +1011,6 @@ const SlimyCueTimerExtension = {
             this._peepVisCbRect  = cbHit(cbXs[3], labelWidths[3]);
             this._vramCbRect     = cbHit(cbXs[4], labelWidths[4]);
             this._autoPlayCbRect = cbHit(cbXs[5], labelWidths[5]);
-            this._emailCbRect    = SLIMY_EMAIL_ENABLED ? cbHit(cbXs[6], labelWidths[6]) : null;
 
             // ── History area ─────────────────────────────────────────────
             if (showTimer) {
@@ -1282,6 +1290,15 @@ const SlimyCueTimerExtension = {
         nodeType.prototype.onMouseDown = function (e, pos) {
             const [mx, my] = pos;
 
+            // 強制中止ボタン
+            if (this._stopBtnRect) {
+                const { x, y, w, h } = this._stopBtnRect;
+                if (mx >= x && mx <= x + w && my >= y && my <= y + h) {
+                    SlimyForceStop.run();
+                    return true;
+                }
+            }
+
             // チェックボックスのクリック判定
             if (this._cbRect) {
                 const { x, y, w, h } = this._cbRect;
@@ -1336,23 +1353,6 @@ const SlimyCueTimerExtension = {
                 const { x, y, w, h } = this._autoPlayCbRect;
                 if (mx >= x && mx <= x + w && my >= y && my <= y + h) {
                     this.properties.autoPlayEnabled = this.properties.autoPlayEnabled === false;
-                    this.setDirtyCanvas(true, false);
-                    return true;
-                }
-            }
-
-            if (this._emailCbRect) {
-                const { x, y, w, h } = this._emailCbRect;
-                if (mx >= x && mx <= x + w && my >= y && my <= y + h) {
-                    const turningOn = !this.properties.emailNotifyEnabled;
-                    if (turningOn && !this.properties.emailAddress) {
-                        // アドレス未設定ならその場で入力を促す
-                        const input = window.prompt("通知先メールアドレスを入力してください:", "");
-                        const addr = (input || "").trim();
-                        if (!addr) { return true; } // 未入力ならONにしない
-                        this.properties.emailAddress = addr;
-                    }
-                    this.properties.emailNotifyEnabled = turningOn;
                     this.setDirtyCanvas(true, false);
                     return true;
                 }
@@ -1434,24 +1434,6 @@ const SlimyCueTimerExtension = {
             origRemoved?.apply(this, arguments);
         };
 
-        nodeType.prototype.getExtraMenuOptions = function (_graphCanvas, options) {
-            origGetExtraMenuOptions?.apply(this, arguments);
-            if (!SLIMY_EMAIL_ENABLED) return;
-            options.push({
-                content: this.properties.emailAddress
-                    ? `メール通知先を変更... (${this.properties.emailAddress})`
-                    : "メール通知先を設定...",
-                callback: () => {
-                    const input = window.prompt("通知先メールアドレスを入力してください（空欄で解除）:", this.properties.emailAddress || "");
-                    if (input === null) return; // キャンセル
-                    const addr = input.trim();
-                    this.properties.emailAddress = addr;
-                    if (!addr) this.properties.emailNotifyEnabled = false;
-                    this.setDirtyCanvas(true, false);
-                },
-            });
-        };
-
         nodeType.prototype.onSerialize = function (o) {
             origSerialize?.apply(this, arguments);
             o.properties = this.properties;
@@ -1466,9 +1448,9 @@ const SlimyCueTimerExtension = {
             if (this.properties.peepNotifySound === undefined) this.properties.peepNotifySound = true;
             if (this.properties.vramCleanupEnabled === undefined) this.properties.vramCleanupEnabled = true;
             if (this.properties.autoPlayEnabled === undefined) this.properties.autoPlayEnabled = true;
-            if (this.properties.emailNotifyEnabled === undefined) this.properties.emailNotifyEnabled = false;
-            if (this.properties.emailAddress === undefined) this.properties.emailAddress = "";
-            if (!SLIMY_EMAIL_ENABLED) this.properties.emailNotifyEnabled = false;
+            // 廃止したメール通知の設定が古いワークフローに残っていたら消す(保存時に書き出さない)
+            delete this.properties.emailNotifyEnabled;
+            delete this.properties.emailAddress;
             if (this.properties.timerVisible === undefined) {
                 this.properties.timerVisible = this.properties.peepOnly === true ? false : true;
             }
